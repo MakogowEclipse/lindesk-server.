@@ -45,7 +45,7 @@ app.get('/ice', auth, async (_, res) => {
   const get = (url, opt) => fetch(url, opt).then(r => r.ok ? r.json() : null).catch(() => null);
   // ExpressTURN (plano grátis, usuário e senha fixos)
   if (E.EXPRESSTURN_USER && E.EXPRESSTURN_PASS) {
-    const h = E.EXPRESSTURN_HOST || 'relay1.expressturn.com';
+    const h = String(E.EXPRESSTURN_HOST || 'relay1.expressturn.com').trim().replace(/^(turns?:)?\/*/i, '').replace(/[:/?].*$/, ''); // só o nome do servidor, sem porta
     list.push({ urls: [`turn:${h}:3478?transport=udp`, `turn:${h}:3478?transport=tcp`, `turns:${h}:443?transport=tcp`], username: E.EXPRESSTURN_USER, credential: E.EXPRESSTURN_PASS });
   }
   const [cf, mt] = await Promise.all([
@@ -56,7 +56,8 @@ app.get('/ice', auth, async (_, res) => {
   ]);
   if (cf && cf.iceServers) list.push(...[].concat(cf.iceServers));
   if (Array.isArray(mt)) list.push(...mt);
-  res.json(list);
+  const okUrl = u => /^(stun|turn|turns):[^\s:/?]+(:\d{1,5})?(\?transport=(udp|tcp))?$/i.test(String(u));
+  res.json(list.map(s => ({ ...s, urls: [].concat(s.urls || []).filter(okUrl) })).filter(s => s.urls.length));
 });
 
 app.post('/register', async (req, res) => {
