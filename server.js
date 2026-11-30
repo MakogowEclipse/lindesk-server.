@@ -41,12 +41,22 @@ app.get('/', (_, res) => res.send('Lindesk server online'));
 
 // ---- Servidores STUN/TURN (Metered) para as chamadas ----
 app.get('/ice', auth, async (_, res) => {
-  const fallback = [{ urls: 'stun:stun.l.google.com:19302' }];
-  try {
-    const r = await fetch(`https://${process.env.METERED_APP}.metered.live/api/v1/turn/credentials?apiKey=${process.env.METERED_KEY}`);
-    const j = await r.json();
-    res.json(r.ok && Array.isArray(j) && j.length ? j : fallback);
-  } catch { res.json(fallback); }
+  const E = process.env, list = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
+  const get = (url, opt) => fetch(url, opt).then(r => r.ok ? r.json() : null).catch(() => null);
+  // ExpressTURN (plano grátis, usuário e senha fixos)
+  if (E.EXPRESSTURN_USER && E.EXPRESSTURN_PASS) {
+    const h = E.EXPRESSTURN_HOST || 'relay1.expressturn.com';
+    list.push({ urls: [`turn:${h}:3478?transport=udp`, `turn:${h}:3478?transport=tcp`, `turns:${h}:443?transport=tcp`], username: E.EXPRESSTURN_USER, credential: E.EXPRESSTURN_PASS });
+  }
+  const [cf, mt] = await Promise.all([
+    // Cloudflare Realtime TURN
+    E.CF_TURN_KEY_ID && E.CF_TURN_TOKEN ? get(`https://rtc.live.cloudflare.com/v1/turn/keys/${E.CF_TURN_KEY_ID}/credentials/generate-ice-servers`, { method: 'POST', headers: { Authorization: `Bearer ${E.CF_TURN_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ttl: 86400 }) }) : null,
+    // Metered
+    E.METERED_APP && E.METERED_KEY ? get(`https://${E.METERED_APP}.metered.live/api/v1/turn/credentials?apiKey=${E.METERED_KEY}`) : null
+  ]);
+  if (cf && cf.iceServers) list.push(...[].concat(cf.iceServers));
+  if (Array.isArray(mt)) list.push(...mt);
+  res.json(list);
 });
 
 app.post('/register', async (req, res) => {
