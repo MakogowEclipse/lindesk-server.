@@ -19,6 +19,7 @@ async function init() {
   create table if not exists friendships(a int, b int, status text, primary key(a,b));
   create table if not exists channels(id serial primary key, group_id int, name text, type text);
   alter table messages add column if not exists channel_id int;
+  create index if not exists messages_channel_idx on messages(channel_id, id);
   alter table users add column if not exists avatar text;
   alter table users add column if not exists status text default 'online';
   alter table chat_groups add column if not exists avatar text;
@@ -188,9 +189,25 @@ app.post('/groups/:id/channels', auth, async (req, res) => {
   const type = req.body.type === 'voice' ? 'voice' : 'text';
   res.json((await q('insert into channels(group_id,name,type) values($1,$2,$3) returning id,name,type', [req.params.id, req.body.name, type])).rows[0]);
 });
+// últimas 50 mensagens; a foto de cada pessoa vai só na primeira mensagem dela (antes ia em todas e deixava a resposta enorme)
+async function chatRows(cid) {
+  const rows = (await q('select username,text,created_at from messages where channel_id=$1 order by id desc limit 50', [cid])).rows.reverse();
+  const names = [...new Set(rows.map(r => r.username))];
+  const map = new Map(names.length ? (await q('select username,avatar from users where username = any($1)', [names])).rows.map(a => [a.username, a.avatar]) : []);
+  const seen = new Set();
+  return rows.map(r => { const first = !seen.has(r.username); seen.add(r.username); return { ...r, avatar: first ? (map.get(r.username) || null) : null }; });
+}
 app.get('/channels/:id/messages', auth, async (req, res) => {
-  if (!(await access(req.user.id, req.params.id))) return res.status(403).json({ error: 'Sem acesso' });
-  res.json((await q('select m.username,m.text,m.created_at,u.avatar from messages m left join users u on u.username=m.username where m.channel_id=$1 order by m.id desc limit 50', [req.params.id])).rows.reverse());
+  const [c, rows] = await Promise.all([access(req.user.id, req.params.id), chatRows(req.params.id)]);
+  if (!c) return res.status(403).json({ error: 'Sem acesso' });
+  res.json(rows);
+});
+app.get('/dm/:uid/messages', auth, async (req, res) => { // abre a conversa e já devolve as mensagens (uma ida ao servidor só)
+  const o = +req.params.uid, me = req.user.id, name = `dm:${Math.min(me, o)}:${Math.max(me, o)}`;
+  const [ok, ch] = await Promise.all([areFriends(me, o), q('select id from channels where name=$1', [name])]);
+  if (!ok) return res.status(403).json({ error: 'Vocês não são amigos' });
+  const c = ch.rows[0] || (await q(`insert into channels(name,type) values($1,'dm') returning id`, [name])).rows[0];
+  res.json({ id: c.id, messages: await chatRows(c.id) });
 });
 
 // ---- Amigos e mensagens diretas ----
