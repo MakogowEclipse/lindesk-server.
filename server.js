@@ -6,7 +6,7 @@ const { Server } = require('socket.io');
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } });
 const SECRET = process.env.JWT_SECRET;
 const q = (t, p) => pool.query(t, p);
-const app = express(); app.use(cors()); app.use(express.json({ limit: '8mb' }));
+const app = express(); app.set('trust proxy', 1); app.use(cors()); app.use(express.json({ limit: '8mb' }));
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
 
@@ -29,6 +29,9 @@ async function init() {
   alter table users add column if not exists c1 text;
   alter table users add column if not exists c2 text;
   alter table users add column if not exists bio text;
+  alter table users add column if not exists verify_login boolean default true;
+  create table if not exists devices(user_id int, device_id text, ip text, ua text, created_at timestamptz default now(), last_seen timestamptz default now(), primary key(user_id, device_id));
+  create table if not exists login_codes(user_id int primary key, code_hash text, device_id text, expires_at timestamptz, attempts int default 0, sent_at timestamptz default now());
   create table if not exists images(id text primary key, mime text not null, data bytea not null, created_at timestamptz default now());`);
 }
 const sign = u => jwt.sign({ id: u.id, username: u.username }, SECRET, { expiresIn: '30d' });
@@ -60,6 +63,27 @@ app.get('/ice', auth, async (_, res) => {
   res.json(list.map(s => ({ ...s, urls: [].concat(s.urls || []).filter(okUrl) })).filter(s => s.urls.length));
 });
 
+// ---- Verificação por e-mail em dispositivo novo ----
+const MAIL_ON = () => !!(process.env.MAIL_RELAY_URL || (process.env.BREVO_KEY && process.env.MAIL_FROM));
+async function sendMail(to, subject, html) {
+  if (process.env.MAIL_RELAY_URL) { // 1) Google Apps Script (usa o seu Gmail, sem telefone nem domínio)
+    const r = await fetch(process.env.MAIL_RELAY_URL, { method: 'POST', headers: { 'content-type': 'text/plain' }, redirect: 'follow',
+      body: JSON.stringify({ secret: process.env.MAIL_RELAY_SECRET || '', to, subject, html }) });
+    const t = (await r.text()).trim();
+    if (!r.ok || t !== 'ok') throw new Error('relay ' + r.status + ' ' + t.slice(0, 120));
+    return;
+  }
+  const r = await fetch('https://api.brevo.com/v3/smtp/email', { method: 'POST', headers: { 'api-key': process.env.BREVO_KEY, 'content-type': 'application/json', accept: 'application/json' }, // 2) Brevo
+    body: JSON.stringify({ sender: { name: process.env.MAIL_NAME || 'Lindesk', email: process.env.MAIL_FROM }, to: [{ email: to }], subject, htmlContent: html }) });
+  if (!r.ok) throw new Error('brevo ' + r.status + ' ' + (await r.text()).slice(0, 200));
+}
+const maskEmail = e => e.replace(/^(.{2}).*(@.*)$/, (_, a, b) => a + '***' + b);
+const codeHash = (code, uid) => require('crypto').createHash('sha256').update(code + ':' + uid + ':' + SECRET).digest('hex');
+const devOf = req => String((req.body && req.body.device) || '').replace(/[^a-zA-Z0-9-]/g, '').slice(0, 64);
+const trustDevice = (uid, dev, req) => dev ? q(`insert into devices(user_id,device_id,ip,ua) values($1,$2,$3,$4) on conflict (user_id,device_id) do update set ip=$3, ua=$4, last_seen=now()`,
+  [uid, dev, req.ip || '', String(req.headers['user-agent'] || '').slice(0, 160)]) : null;
+const sessionOf = u => ({ token: sign(u), user: { id: u.id, username: u.username, avatar: u.avatar, status: u.status } });
+
 app.post('/register', async (req, res) => {
   const { username, email, password } = req.body;
   if (!username || !email || !password || password.length < 6)
@@ -68,6 +92,7 @@ app.post('/register', async (req, res) => {
     const hash = await bcrypt.hash(password, 10);
     const r = await q('insert into users(username,email,password_hash) values($1,$2,$3) returning id,username',
       [username.trim(), email.trim().toLowerCase(), hash]);
+    await trustDevice(r.rows[0].id, devOf(req), req);
     res.json({ token: sign(r.rows[0]), user: r.rows[0] });
   } catch (e) {
     res.status(409).json({ error: 'Usuário ou e-mail já existe' });
@@ -76,12 +101,46 @@ app.post('/register', async (req, res) => {
 
 app.post('/login', async (req, res) => {
   const { email, password } = req.body;
-  const r = await q('select * from users where email=$1', [(email || '').trim().toLowerCase()]);
-  const u = r.rows[0];
+  const u = (await q('select * from users where email=$1', [(email || '').trim().toLowerCase()])).rows[0];
   if (!u || !(await bcrypt.compare(password || '', u.password_hash)))
     return res.status(401).json({ error: 'E-mail ou senha incorretos' });
-  res.json({ token: sign(u), user: { id: u.id, username: u.username, avatar: u.avatar, status: u.status } });
+  const dev = devOf(req);
+  if (MAIL_ON() && u.verify_login !== false) {
+    if (!dev) return res.status(426).json({ error: 'Atualize o Lindesk para entrar na sua conta.' });
+    const ds = (await q('select device_id, ip from devices where user_id=$1', [u.id])).rows, known = ds.find(d => d.device_id === dev);
+    // conta sem nenhum dispositivo ainda: confia neste (contas antigas); senão, dispositivo desconhecido (ou IP novo, se VERIFY_NEW_IP=1) pede código
+    if (ds.length && (!known || (process.env.VERIFY_NEW_IP === '1' && known.ip !== req.ip))) {
+      const last = (await q('select sent_at from login_codes where user_id=$1', [u.id])).rows[0];
+      if (last && Date.now() - new Date(last.sent_at).getTime() < 60000) return res.status(429).json({ error: 'Aguarde 1 minuto para pedir outro código.' });
+      const code = String(require('crypto').randomInt(0, 1000000)).padStart(6, '0');
+      await q(`insert into login_codes(user_id,code_hash,device_id,expires_at,attempts,sent_at) values($1,$2,$3,now()+interval '10 minutes',0,now())
+        on conflict (user_id) do update set code_hash=$2, device_id=$3, expires_at=now()+interval '10 minutes', attempts=0, sent_at=now()`, [u.id, codeHash(code, u.id), dev]);
+      const html = `<div style="font-family:Arial,sans-serif;max-width:420px;margin:auto"><h2 style="color:#009c3b">Lindesk</h2><p>Alguém tentou entrar na sua conta em um dispositivo novo (IP ${req.ip || '?'}). Se foi você, use este código:</p><p style="font-size:34px;letter-spacing:8px;font-weight:bold">${code}</p><p>Ele vale por 10 minutos. Se não foi você, ignore este e-mail e troque sua senha.</p></div>`;
+      try { await sendMail(u.email, 'Seu código de verificação do Lindesk', html); }
+      catch (e) { console.log('[email]', e.message); return res.status(502).json({ error: 'Não consegui enviar o e-mail agora. Tente de novo em instantes.' }); }
+      return res.json({ verify: true, email: maskEmail(u.email) });
+    }
+  }
+  await trustDevice(u.id, dev, req);
+  res.json(sessionOf(u));
 });
+app.post('/login/verify', async (req, res) => {
+  const dev = devOf(req), u = (await q('select * from users where email=$1', [String(req.body.email || '').trim().toLowerCase()])).rows[0];
+  const c = u && (await q('select * from login_codes where user_id=$1', [u.id])).rows[0];
+  if (!c || c.device_id !== dev || new Date(c.expires_at) < new Date()) return res.status(400).json({ error: 'Código expirado. Entre de novo para receber outro.' });
+  if (c.attempts >= 5) { await q('delete from login_codes where user_id=$1', [u.id]); return res.status(429).json({ error: 'Muitas tentativas. Entre de novo para receber outro código.' }); }
+  const ok = require('crypto').timingSafeEqual(Buffer.from(codeHash(String(req.body.code || '').trim(), u.id)), Buffer.from(c.code_hash));
+  if (!ok) { await q('update login_codes set attempts=attempts+1 where user_id=$1', [u.id]); return res.status(400).json({ error: 'Código incorreto.' }); }
+  await q('delete from login_codes where user_id=$1', [u.id]); await trustDevice(u.id, dev, req);
+  res.json(sessionOf(u));
+});
+app.get('/security', auth, async (req, res) => {
+  const u = (await q('select verify_login from users where id=$1', [req.user.id])).rows[0] || {};
+  const d = (await q('select device_id id, ip, ua, last_seen from devices where user_id=$1 order by last_seen desc', [req.user.id])).rows;
+  res.json({ mail: MAIL_ON(), verify_login: u.verify_login !== false, devices: d });
+});
+app.post('/security', auth, async (req, res) => { await q('update users set verify_login=$1 where id=$2', [!!req.body.verify_login, req.user.id]); res.json({ ok: true }); });
+app.post('/devices/remove', auth, async (req, res) => { await q('delete from devices where user_id=$1 and device_id=$2', [req.user.id, String(req.body.device || '')]); res.json({ ok: true }); });
 
 const uids = c => c.name.split(':').slice(1).map(Number);
 const roleOf = async (uid, gid) => {
@@ -211,7 +270,7 @@ app.delete('/me', auth, async (req, res) => {
   io.in('u' + u.id).disconnectSockets(true); res.json({ ok: true });
 });
 // ---- Presença (online / não perturbe / offline) ----
-const statusMap = new Map();
+const statusMap = new Map(), gameMap = new Map();
 function presenceOf(uid) {
   const room = io.sockets.adapter.rooms.get('u' + uid), s = statusMap.get(uid) || 'online';
   return !room || !room.size || s === 'offline' ? 'offline' : s;
@@ -219,11 +278,11 @@ function presenceOf(uid) {
 async function broadcast(uid) {
   const st = presenceOf(uid);
   const r = await q(`select case when a=$1 then b else a end fid from friendships where status='ok' and (a=$1 or b=$1)`, [uid]);
-  [...r.rows.map(x => x.fid), uid].forEach(f => io.to('u' + f).emit('presence', { id: uid, status: st }));
+  [...r.rows.map(x => x.fid), uid].forEach(f => io.to('u' + f).emit('presence', { id: uid, status: st, game: st === 'offline' ? null : (gameMap.get(uid) || null) }));
 }
 app.get('/me', auth, async (req, res) => {
   const u = (await q('select id,username,avatar,status from users where id=$1', [req.user.id])).rows[0];
-  if (!u) return res.status(401).json({ error: 'Não autenticado' }); res.json(u);
+  if (!u) return res.status(401).json({ error: 'Não autenticado' }); res.json({ ...u, token: sign(u) });
 });
 app.post('/me/status', auth, async (req, res) => {
   const s = ['online', 'dnd', 'offline'].includes(req.body.status) ? req.body.status : 'online';
@@ -255,7 +314,8 @@ app.get('/img/:id', async (req, res) => {
 app.get('/profile/:username', auth, async (req, res) => {
   const u = (await q('select id,username,avatar,banner,c1,c2,bio from users where lower(username)=lower($1)', [req.params.username])).rows[0];
   if (!u) return res.status(404).json({ error: 'Usuário não encontrado' });
-  res.json({ ...u, status: presenceOf(u.id) });
+  const st = presenceOf(u.id);
+  res.json({ ...u, status: st, game: st === 'offline' ? null : (gameMap.get(u.id) || null) });
 });
 const HEX = /^#[0-9a-fA-F]{6}$/;
 app.post('/me/profile', auth, async (req, res) => {
@@ -281,7 +341,8 @@ io.use((s, next) => {
 io.on('connection', socket => {
   const uid = socket.user.id; socket.join('u' + uid);
   q('select status from users where id=$1', [uid]).then(r => { statusMap.set(uid, (r.rows[0] && r.rows[0].status) || 'online'); broadcast(uid); });
-  socket.on('disconnect', () => broadcast(uid));
+  socket.on('disconnect', () => { if (presenceOf(uid) === 'offline') gameMap.delete(uid); broadcast(uid); });
+  socket.on('game:set', g => { const n = typeof g === 'string' ? g.replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 40) : ''; if (n) gameMap.set(uid, n); else gameMap.delete(uid); broadcast(uid); });
   q('select group_id from members where user_id=$1', [uid]).then(r => r.rows.forEach(x => socket.join('grp' + x.group_id)));
   socket.on('chat:join', async cid => { if (await access(uid, cid)) socket.join('c' + cid); });
   socket.on('chat:send', async ({ cid, text }) => {
