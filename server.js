@@ -20,6 +20,10 @@ async function init() {
   create table if not exists channels(id serial primary key, group_id int, name text, type text);
   alter table messages add column if not exists channel_id int;
   create index if not exists messages_channel_idx on messages(channel_id, id);
+  alter table messages add column if not exists edited boolean default false;
+  alter table messages add column if not exists pinned boolean default false;
+  alter table messages add column if not exists reply_to int;
+  alter table messages add column if not exists fwd text;
   alter table users add column if not exists avatar text;
   alter table users add column if not exists status text default 'online';
   alter table chat_groups add column if not exists avatar text;
@@ -190,8 +194,9 @@ app.post('/groups/:id/channels', auth, async (req, res) => {
   res.json((await q('insert into channels(group_id,name,type) values($1,$2,$3) returning id,name,type', [req.params.id, req.body.name, type])).rows[0]);
 });
 // últimas 50 mensagens; a foto de cada pessoa vai só na primeira mensagem dela (antes ia em todas e deixava a resposta enorme)
-async function chatRows(cid) {
-  const rows = (await q('select username,text,created_at from messages where channel_id=$1 order by id desc limit 50', [cid])).rows.reverse();
+async function chatRows(cid, pinnedOnly) {
+  const rows = (await q(`select m.id,m.username,m.text,m.created_at,m.edited,m.pinned,m.reply_to,m.fwd,r.username as reply_user,left(r.text,120) as reply_text
+    from messages m left join messages r on r.id=m.reply_to and r.channel_id=m.channel_id where m.channel_id=$1 ${pinnedOnly ? 'and m.pinned' : ''} order by m.id desc limit 50`, [cid])).rows.reverse();
   const names = [...new Set(rows.map(r => r.username))];
   const map = new Map(names.length ? (await q('select username,avatar from users where username = any($1)', [names])).rows.map(a => [a.username, a.avatar]) : []);
   const seen = new Set();
@@ -199,6 +204,11 @@ async function chatRows(cid) {
 }
 app.get('/channels/:id/messages', auth, async (req, res) => {
   const [c, rows] = await Promise.all([access(req.user.id, req.params.id), chatRows(req.params.id)]);
+  if (!c) return res.status(403).json({ error: 'Sem acesso' });
+  res.json(rows);
+});
+app.get('/channels/:id/pins', auth, async (req, res) => {
+  const [c, rows] = await Promise.all([access(req.user.id, req.params.id), chatRows(req.params.id, true)]);
   if (!c) return res.status(403).json({ error: 'Sem acesso' });
   res.json(rows);
 });
@@ -362,13 +372,40 @@ io.on('connection', socket => {
   socket.on('game:set', g => { const n = typeof g === 'string' ? g.replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 40) : ''; if (n) gameMap.set(uid, n); else gameMap.delete(uid); broadcast(uid); });
   q('select group_id from members where user_id=$1', [uid]).then(r => r.rows.forEach(x => socket.join('grp' + x.group_id)));
   socket.on('chat:join', async cid => { if (await access(uid, cid)) socket.join('c' + cid); });
-  socket.on('chat:send', async ({ cid, text }) => {
-    const c = text && await access(uid, cid); if (!c) return;
+  socket.on('chat:send', async ({ cid, text, reply_to, fwd }) => {
+    text = typeof text === 'string' ? text : '';
+    const c = text && text.length <= 4000 && await access(uid, cid); if (!c) return;
     if (c.type === 'text' && c.perm_write === 'admin' && !c.admin) return socket.emit('chat:denied');
-    await q('insert into messages(channel_id,username,text) values($1,$2,$3)', [cid, socket.user.username, text]);
+    const rp = reply_to ? (await q('select id,username,left(text,120) as text from messages where id=$1 and channel_id=$2', [+reply_to || 0, cid])).rows[0] || null : null;
+    const fw = typeof fwd === 'string' ? fwd.replace(/[\u0000-\u001f<>]/g, '').slice(0, 40) || null : null;
+    const mid = (await q('insert into messages(channel_id,username,text,reply_to,fwd) values($1,$2,$3,$4,$5) returning id', [cid, socket.user.username, text, rp ? rp.id : null, fw])).rows[0].id;
     const av = (await q('select avatar from users where id=$1', [uid])).rows[0];
-    io.to('c' + cid).emit('chat:msg', { cid, username: socket.user.username, text, created_at: new Date(), avatar: av && av.avatar });
+    io.to('c' + cid).emit('chat:msg', { cid, id: mid, username: socket.user.username, text, created_at: new Date(), avatar: av && av.avatar, reply_to: rp ? rp.id : null, reply_user: rp ? rp.username : null, reply_text: rp ? rp.text : null, fwd: fw });
     if (c.type === 'dm') { const o = uids(c).find(x => x !== uid); io.to('u' + o).emit('notify', { kind: 'dm', cid, username: socket.user.username, text: /^\[img:[0-9a-f]+\]$/.test(text) ? '📷 Imagem' : text.slice(0, 120) }); }
+  });
+  // ---- editar, apagar e fixar mensagens ----
+  const reply = ack => r => typeof ack === 'function' && ack(r);
+  socket.on('chat:edit', async ({ cid, id, text } = {}, ack) => {
+    const done = reply(ack); text = typeof text === 'string' ? text.trim() : '';
+    if (!text || text.length > 4000 || /^\[img:/.test(text)) return done({ error: 'Texto inválido' });
+    if (!(await access(uid, cid))) return done({ error: 'Sem acesso' });
+    const r = await q(`update messages set text=$1, edited=true where id=$2 and channel_id=$3 and username=$4 and text not like '[img:%' returning id`, [text, +id || 0, cid, socket.user.username]);
+    if (!r.rowCount) return done({ error: 'Não foi possível editar' });
+    io.to('c' + cid).emit('chat:edited', { cid, id: +id, text }); done({ ok: true });
+  });
+  socket.on('chat:delete', async ({ cid, id } = {}, ack) => {
+    const done = reply(ack), c = await access(uid, cid); if (!c) return done({ error: 'Sem acesso' });
+    let r = await q('delete from messages where id=$1 and channel_id=$2 and username=$3 returning id', [+id || 0, cid, socket.user.username]);
+    if (!r.rowCount && c.type !== 'dm' && c.admin) r = await q('delete from messages where id=$1 and channel_id=$2 returning id', [+id || 0, cid]);
+    if (!r.rowCount) return done({ error: 'Sem permissão para apagar' });
+    io.to('c' + cid).emit('chat:deleted', { cid, id: +id }); done({ ok: true });
+  });
+  socket.on('chat:pin', async ({ cid, id, pinned } = {}, ack) => {
+    const done = reply(ack), c = await access(uid, cid); if (!c) return done({ error: 'Sem acesso' });
+    if (c.type !== 'dm' && !c.admin) return done({ error: 'Só administradores fixam mensagens aqui' });
+    const r = await q('update messages set pinned=$1 where id=$2 and channel_id=$3 returning id', [!!pinned, +id || 0, cid]);
+    if (!r.rowCount) return done({ error: 'Mensagem não encontrada' });
+    io.to('c' + cid).emit('chat:pinned', { cid, id: +id, pinned: !!pinned }); done({ ok: true });
   });
   socket.on('voice:query', async gid => {
     if (!(await q('select 1 from members where group_id=$1 and user_id=$2', [gid, uid])).rowCount) return;
